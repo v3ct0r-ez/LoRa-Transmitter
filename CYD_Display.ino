@@ -28,29 +28,36 @@
 #define COL_BG        lv_color_hex(0x1A1A2E)
 #define COL_CARD      lv_color_hex(0x16213E)
 #define COL_HEADER    lv_color_hex(0x2D1B69)   // viola scuro
-#define COL_TEMP      lv_color_hex(0xFF6B6B)
-#define COL_HUM       lv_color_hex(0x4ECDC4)
-#define COL_PRESS     lv_color_hex(0xA29BFE)
 #define COL_BATT      lv_color_hex(0x6BCB77)
 #define COL_WHITE     lv_color_hex(0xECECEC)
 #define COL_GRAY      lv_color_hex(0x888888)
+#define COL_OK        lv_color_hex(0x00E676)
+#define COL_ALARM     lv_color_hex(0xFF1744)
+
+// Se non arriva nulla per questo tempo il link è considerato perso.
+// Il TX trasmette ogni 30 s: 90 s = 3 pacchetti persi di fila.
+#define LINK_TIMEOUT_MS 90000
 
 // =============================================================================
-//  Struttura dati ESP-NOW
+//  Struttura dati ESP-NOW — DEVE essere identica nel ricevitore
 // =============================================================================
 struct ESPNowData {
-    uint16_t batteria_mv;
+    uint16_t batteria_mv;        // 0 = fuel gauge assente sul TX
     uint8_t  batteria_soc;
-    int8_t   batteria_crate;
+    int16_t  batteria_crate;     // decimi di %/h
     uint8_t  nodeId;
     int8_t   rssi;
     uint32_t packetCount;
     uint8_t  errorRate;
 } __attribute__((packed));
+static_assert(sizeof(ESPNowData) == 12, "ESPNowData deve essere 12 byte (uguale al ricevitore)");
 
-static volatile bool  newData  = false;
-static ESPNowData     rxData   = {};
-static ESPNowData     dispData = {};
+// La callback ESP-NOW gira nel task WiFi: passa i dati al loop() tramite una
+// coda di lunghezza 1 (xQueueOverwrite tiene solo l'ultimo pacchetto), così
+// non c'è mai una lettura a metà di una scrittura.
+static QueueHandle_t rxQueue  = nullptr;
+static uint32_t      lastRxMs = 0;
+static bool          linkUp   = false;
 
 // ── LVGL widget handles ───────────────────────────────────────────────────────
 static lv_obj_t *label_node, *label_rssi_txt, *bar_rssi;
@@ -82,6 +89,10 @@ bool loadCalibration() {
     return n == sizeof(cal) && cal.valid;
 }
 
+// Interpolazione bilineare nella cella 2x2 della griglia che contiene il punto.
+// Funziona sia con assi raw crescenti sia decrescenti (dipende da come è
+// montato il pannello) e fuori dalla griglia estrapola fino a mezza cella,
+// così i 20 px di bordo fuori dai target restano raggiungibili.
 void rawToScreen(int32_t rx, int32_t ry, int &sx, int &sy) {
     float rx_col[3], ry_row[3];
     for (int c=0; c<3; c++)
@@ -89,21 +100,24 @@ void rawToScreen(int32_t rx, int32_t ry, int &sx, int &sy) {
     for (int r=0; r<3; r++)
         ry_row[r] = (cal.pts[r*3].ry + cal.pts[r*3+1].ry + cal.pts[r*3+2].ry) / 3.0f;
 
-    int col = (rx >= rx_col[1]) ? 1 : 0;
-    if (col > 1) col = 1;
-    int row = (ry >= ry_row[1]) ? 1 : 0;
-    if (row > 1) row = 1;
+    // Cella: 1 se il punto è oltre il centro nel verso dell'asse, altrimenti 0
+    int col = ((rx - rx_col[1]) * (rx_col[2] - rx_col[0]) >= 0) ? 1 : 0;
+    int row = ((ry - ry_row[1]) * (ry_row[2] - ry_row[0]) >= 0) ? 1 : 0;
 
-    CalPoint &p00=cal.pts[row*3+col],   &p10=cal.pts[row*3+col+1];
+    CalPoint &p00=cal.pts[row*3+col],    &p10=cal.pts[row*3+col+1];
     CalPoint &p01=cal.pts[(row+1)*3+col],&p11=cal.pts[(row+1)*3+col+1];
 
-    float tx = (rx_col[col+1]-rx_col[col])>0
-               ? constrain((float)(rx-rx_col[col])/(rx_col[col+1]-rx_col[col]),0.0f,1.0f) : 0.5f;
-    float ty = (ry_row[row+1]-ry_row[row])>0
-               ? constrain((float)(ry-ry_row[row])/(ry_row[row+1]-ry_row[row]),0.0f,1.0f) : 0.5f;
+    float dx = rx_col[col+1] - rx_col[col];
+    float dy = ry_row[row+1] - ry_row[row];
+    float tx = fabsf(dx) > 1.0f ? (rx - rx_col[col]) / dx : 0.5f;
+    float ty = fabsf(dy) > 1.0f ? (ry - ry_row[row]) / dy : 0.5f;
+    tx = constrain(tx, -0.5f, 1.5f);
+    ty = constrain(ty, -0.5f, 1.5f);
 
-    sx = constrain((int)((p00.sx*(1-tx)+p10.sx*tx)*(1-ty)+(p01.sx*(1-tx)+p11.sx*tx)*ty),0,SCREEN_W-1);
-    sy = constrain((int)((p00.sy*(1-ty)+p01.sy*ty)*(1-tx)+(p10.sy*(1-ty)+p11.sy*ty)*tx),0,SCREEN_H-1);
+    float fx = (p00.sx*(1-tx) + p10.sx*tx)*(1-ty) + (p01.sx*(1-tx) + p11.sx*tx)*ty;
+    float fy = (p00.sy*(1-tx) + p10.sy*tx)*(1-ty) + (p01.sy*(1-tx) + p11.sy*tx)*ty;
+    sx = constrain((int)lroundf(fx), 0, SCREEN_W-1);
+    sy = constrain((int)lroundf(fy), 0, SCREEN_H-1);
 }
 
 void drawTarget(int x, int y, uint16_t col) {
@@ -207,9 +221,10 @@ void lvgl_touch_cb(lv_indev_t *indev, lv_indev_data_t *data) {
 // =============================================================================
 void espnow_recv_cb(const esp_now_recv_info_t *info,
                     const uint8_t *data, int len) {
-    if (len != sizeof(ESPNowData)) return;
-    memcpy(&rxData, data, sizeof(ESPNowData));
-    newData = true;
+    if (len != sizeof(ESPNowData) || rxQueue == nullptr) return;
+    ESPNowData d;
+    memcpy(&d, data, sizeof(ESPNowData));
+    xQueueOverwrite(rxQueue, &d);
 }
 
 // =============================================================================
@@ -316,7 +331,7 @@ void buildUI() {
 
 // =============================================================================
 void updateUI(const ESPNowData &d) {
-    char buf[16];
+    char buf[24];
 
     snprintf(buf, sizeof(buf), "Node: %d", d.nodeId);
     lv_label_set_text(label_node, buf);
@@ -327,32 +342,40 @@ void updateUI(const ESPNowData &d) {
     lv_bar_set_value(bar_rssi, map(constrain((int)d.rssi,-110,-30),-110,-30,0,100), LV_ANIM_ON);
     lv_obj_set_style_bg_color(bar_rssi, rssiCol(d.rssi), LV_PART_INDICATOR);
 
-    snprintf(buf, sizeof(buf), "%u", d.batteria_soc);
-    lv_label_set_text(label_soc, buf);
+    if (d.batteria_mv == 0) {
+        // Il TX non ha trovato il MAX17048: niente numeri inventati
+        lv_label_set_text(label_soc,   "--");
+        lv_label_set_text(label_volt,  "-.---");
+        lv_label_set_text(label_crate, "fuel gauge N/D");
+        lv_bar_set_value(bar_batt, 0, LV_ANIM_OFF);
+    } else {
+        snprintf(buf, sizeof(buf), "%u", d.batteria_soc);
+        lv_label_set_text(label_soc, buf);
 
-    int v_int = d.batteria_mv / 1000;
-    int v_dec = d.batteria_mv % 1000;
-    snprintf(buf, sizeof(buf), "%d.%03d", v_int, v_dec);
-    lv_label_set_text(label_volt, buf);
+        snprintf(buf, sizeof(buf), "%u.%03u",
+                 (unsigned)(d.batteria_mv / 1000), (unsigned)(d.batteria_mv % 1000));
+        lv_label_set_text(label_volt, buf);
 
-    if (d.batteria_crate >= 0)
-        snprintf(buf, sizeof(buf), "carica: +%d %%/h", (int)d.batteria_crate);
-    else
-        snprintf(buf, sizeof(buf), "scarica: %d %%/h", (int)d.batteria_crate);
-    lv_label_set_text(label_crate, buf);
+        int c = d.batteria_crate;
+        int a = c < 0 ? -c : c;
+        if (c > 0)      snprintf(buf, sizeof(buf), "carica: +%d.%d %%/h",  a / 10, a % 10);
+        else if (c < 0) snprintf(buf, sizeof(buf), "scarica: -%d.%d %%/h", a / 10, a % 10);
+        else            snprintf(buf, sizeof(buf), "stabile");
+        lv_label_set_text(label_crate, buf);
 
-    lv_bar_set_value(bar_batt, d.batteria_soc, LV_ANIM_ON);
-    lv_color_t bc = (d.batteria_soc > 50) ? COL_BATT
-                  : (d.batteria_soc > 20) ? lv_color_hex(0xFFD600)
-                  : lv_color_hex(0xFF1744);
-    lv_obj_set_style_bg_color(bar_batt, bc, LV_PART_INDICATOR);
+        lv_bar_set_value(bar_batt, d.batteria_soc, LV_ANIM_ON);
+        lv_color_t bc = (d.batteria_soc > 50) ? COL_BATT
+                      : (d.batteria_soc > 20) ? lv_color_hex(0xFFD600)
+                      : COL_ALARM;
+        lv_obj_set_style_bg_color(bar_batt, bc, LV_PART_INDICATOR);
+    }
 
     snprintf(buf, sizeof(buf), "PKT:%lu", (unsigned long)d.packetCount);
     lv_label_set_text(label_pkt, buf);
     snprintf(buf, sizeof(buf), "ERR:%d%%", (int)d.errorRate);
     lv_label_set_text(label_err, buf);
     lv_label_set_text(label_status, "RX OK");
-    lv_obj_set_style_text_color(label_status, lv_color_hex(0x00E676), 0);
+    lv_obj_set_style_text_color(label_status, COL_OK, 0);
 }
 
 // =============================================================================
@@ -384,6 +407,9 @@ void setup() {
     }
 
     lv_init();
+    // Base dei tempi di LVGL 9: senza questa, animazioni, timer e
+    // refresh periodico dipendono dalla configurazione di lv_conf.h
+    lv_tick_set_cb([]() -> uint32_t { return millis(); });
     lvDisp = lv_display_create(SCREEN_W, SCREEN_H);
     lv_display_set_flush_cb(lvDisp, lvgl_flush_cb);
     lv_display_set_buffers(lvDisp, lvBuf, NULL, sizeof(lvBuf), LV_DISPLAY_RENDER_MODE_PARTIAL);
@@ -398,6 +424,7 @@ void setup() {
     Serial.printf("[OK] MAC CYD: %s\n", WiFi.macAddress().c_str());
     Serial.println("     <- Inserisci in CYD_MAC nel ricevitore ESP32-S3");
 
+    rxQueue = xQueueCreate(1, sizeof(ESPNowData));
     if (esp_now_init() == ESP_OK) {
         esp_now_register_recv_cb(espnow_recv_cb);
         Serial.println("[OK] ESP-NOW in ascolto");
@@ -412,10 +439,11 @@ void setup() {
 
 // =============================================================================
 void loop() {
-    if (newData) {
-        newData = false;
-        memcpy(&dispData, &rxData, sizeof(ESPNowData));
-        updateUI(dispData);
+    ESPNowData d;
+    if (rxQueue && xQueueReceive(rxQueue, &d, 0) == pdTRUE) {
+        lastRxMs = millis();
+        linkUp   = true;
+        updateUI(d);
     }
 
     static uint32_t lastSec = 0;
@@ -423,8 +451,18 @@ void loop() {
         lastSec = millis();
         uint32_t s = millis()/1000;
         char buf[16];
-        snprintf(buf, sizeof(buf), "%02lu:%02lu:%02lu", s/3600, (s%3600)/60, s%60);
+        snprintf(buf, sizeof(buf), "%02lu:%02lu:%02lu",
+                 (unsigned long)(s/3600), (unsigned long)((s%3600)/60), (unsigned long)(s%60));
         lv_label_set_text(label_uptime, buf);
+
+        // Nessun pacchetto da troppo tempo: i valori a schermo sono vecchi
+        if (linkUp && millis() - lastRxMs > LINK_TIMEOUT_MS) {
+            linkUp = false;
+            lv_label_set_text(label_status, "NO LINK");
+            lv_obj_set_style_text_color(label_status, COL_ALARM, 0);
+            lv_obj_set_style_text_color(label_rssi_txt, COL_GRAY, 0);
+            lv_bar_set_value(bar_rssi, 0, LV_ANIM_OFF);
+        }
     }
 
     lv_timer_handler();

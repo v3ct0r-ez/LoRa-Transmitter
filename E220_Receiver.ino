@@ -20,16 +20,55 @@
 //    ESP32-S3 GPIO6  → E220 AUX (pin 5)
 //    ESP32-S3 3.3V   → E220 VCC (pin 6)
 //    ESP32-S3 GND    → E220 GND (pin 7)
+//
+//  Richiede secrets.h nella cartella dello sketch (identico a quello del TX).
 // =============================================================================
 
+#include <Preferences.h>
+#include "mbedtls/aes.h"
+#include "mbedtls/md.h"
+#include "secrets.h"        // AES_KEY, MAC_KEY, LORA_CRYPT_HIGH/LOW
 
+#ifdef SECRETS_EXAMPLE
+  #error "secrets.h contiene ancora le chiavi di esempio: generane di nuove e rimuovi SECRETS_EXAMPLE"
+#endif
+
+// Payload in chiaro — DEVE essere identico al trasmettitore.
 struct SensorPayload {
     uint8_t  nodeId;
-    uint16_t batteria_mv;        // tensione cella in mV (MAX17048)
+    uint16_t batteria_mv;        // tensione cella in mV (MAX17048), 0 = gauge assente
     uint8_t  batteria_soc;       // 0-100 % (MAX17048)
-    int8_t   batteria_crate;     // %/h, +carica / -scarica (MAX17048)
+    int16_t  batteria_crate;     // decimi di %/h, +carica / -scarica (MAX17048)
     uint32_t timestamp_ms;
 } __attribute__((packed));
+static_assert(sizeof(SensorPayload) == 10, "SensorPayload deve essere 10 byte (uguale al TX)");
+
+// Struttura dati ESP-NOW — DEVE essere identica nel CYD
+struct ESPNowData {
+    uint16_t batteria_mv;
+    uint8_t  batteria_soc;
+    int16_t  batteria_crate;     // decimi di %/h
+    uint8_t  nodeId;
+    int8_t   rssi;
+    uint32_t packetCount;
+    uint8_t  errorRate;
+} __attribute__((packed));
+static_assert(sizeof(ESPNowData) == 12, "ESPNowData deve essere 12 byte (uguale al CYD)");
+
+struct RxStats {
+    uint32_t ok = 0, errori = 0, saltati = 0;
+    int      last_rssi  = 0;
+    uint32_t last_rx_ms = 0;
+    uint32_t last_nonce = 0;     // protezione replay: il nonce deve crescere
+    bool     have_nonce = false;
+};
+static RxStats stats;
+
+// Formatta un valore in decimi con segno: -5 → "-0.5", 12 → "+1.2"
+void fmtTenths(char *out, size_t n, int16_t v) {
+    int a = v < 0 ? -(int)v : v;
+    snprintf(out, n, "%c%d.%d", v < 0 ? '-' : '+', a / 10, a % 10);
+}
 
 
 // ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -41,17 +80,6 @@ struct SensorPayload {
 
 // MAC address del CYD — leggila dal monitor seriale del CYD al primo avvio
 static const uint8_t CYD_MAC[6] = { 0x88, 0x13, 0xBF, 0x24, 0xB4, 0x14 };
-
-// Struttura dati ESP-NOW — identica nel CYD
-struct ESPNowData {
-    uint16_t batteria_mv;
-    uint8_t  batteria_soc;
-    int8_t   batteria_crate;
-    uint8_t  nodeId;
-    int8_t   rssi;
-    uint32_t packetCount;
-    uint8_t  errorRate;
-} __attribute__((packed));
 
 static bool espnowReady = false;
 
@@ -84,13 +112,6 @@ void initEspNow() {
     Serial.println("[OK] ESP-NOW pronto");
 }
 
-struct RxStats {
-    uint32_t ok = 0, errori = 0, saltati = 0;
-    int      last_rssi  = 0;
-    uint32_t last_rx_ms = 0;
-};
-static RxStats stats;
-
 void sendToDisplay(const SensorPayload &p, int rssi) {
     if (!espnowReady) return;
     ESPNowData d;
@@ -98,7 +119,7 @@ void sendToDisplay(const SensorPayload &p, int rssi) {
     d.batteria_soc   = p.batteria_soc;
     d.batteria_crate = p.batteria_crate;
     d.nodeId         = p.nodeId;
-    d.rssi           = (int8_t)rssi;
+    d.rssi           = (int8_t)constrain(rssi, -128, 127);
     d.packetCount    = stats.ok;
     uint32_t tot     = stats.ok + stats.errori;
     d.errorRate      = tot > 0 ? (uint8_t)((float)stats.errori / tot * 100.0f) : 0;
@@ -127,12 +148,14 @@ void sendToDisplay(const SensorPayload &p, int rssi) {
 
 // ── Canale (addr 04H) — 0 fino a 80 ──────────────────────────────────────────
 //    Frequenza effettiva = 850.125 + CHANNEL MHz
-#define LORA_CHANNEL        23      // 873.125 MHz (factory default)
+//    18 = 868.125 MHz (sotto-banda UE 868.0-868.6 MHz) — vedi note nel TX
+#define LORA_CHANNEL        18
 
 // ── UART baud rate (addr 02H bit[7:5]) ───────────────────────────────────────
-//    DEVONO corrispondere tra loro
+//    DEVONO corrispondere tra loro (verificato a compile time)
 //    0x00=1200  0x01=2400  0x02=4800  0x03=9600 (default)
 //    0x04=19200  0x05=38400  0x06=57600  0x07=115200
+//    Nota: in config mode l'E220 usa sempre 9600 8N1, indipendentemente da qui.
 #define LORA_UART_BAUD      9600
 #define LORA_UART_BPS       0x03
 
@@ -155,10 +178,10 @@ void sendToDisplay(const SensorPayload &p, int rssi) {
 
 // ── Potenza TX (addr 03H bit[1:0]) ───────────────────────────────────────────
 //    0x00=22dBm (default)  0x01=17dBm  0x02=13dBm  0x03=10dBm
-#define LORA_TX_POWER       0x00
+#define LORA_TX_POWER       0x02
 
 // ── RSSI byte in coda al payload ricevuto (addr 05H bit[7]) ──────────────────
-//    Se abilitato: RX vede [payload][1 byte RSSI]
+//    Se abilitato: RX vede [frame][1 byte RSSI]
 //    PACKET_SIZE viene aggiornato automaticamente.
 //    0x00=disabilitato (default)  0x01=abilitato
 #define LORA_RSSI_BYTE      0x01
@@ -175,47 +198,13 @@ void sendToDisplay(const SensorPayload &p, int rssi) {
 //    0x00=500ms (default)  0x01=1s  0x02=1.5s  ...  0x07=4s
 #define LORA_WOR_CYCLE      0x00
 
-// ── Chiave cifratura (addr 06H-07H, write-only) ───────────────────────────────
-#define LORA_CRYPT_HIGH     0xA3    // stesso valore del trasmettitore
-#define LORA_CRYPT_LOW      0x7F    // stesso valore del trasmettitore
+// ── Chiave cifratura hardware (addr 06H-07H) ─────────────────────────────────
+//    LORA_CRYPT_HIGH / LORA_CRYPT_LOW sono definiti in secrets.h
 
 // ── Timing ────────────────────────────────────────────────────────────────────
 #define AUX_TIMEOUT_MS      5000
 #define RX_PACKET_WAIT_MS   300
 #define STATS_INTERVAL_MS   30000
-
-
-// ╔═══════════════════════════════════════════════════════════════════════════╗
-// ║                    CIFRATURA SOFTWARE AES-128 CTR                        ║
-// ╚═══════════════════════════════════════════════════════════════════════════╝
-#include "mbedtls/aes.h"
-
-static const uint8_t AES_KEY[16] = {
-    0x2B, 0x7E, 0x15, 0x16, 0x28, 0xAE, 0xD2, 0xA6,
-    0xAB, 0xF7, 0x15, 0x88, 0x09, 0xCF, 0x4F, 0x3C
-};
-
-void aesCtr(uint8_t* data, size_t len, uint32_t nonce) {
-    mbedtls_aes_context ctx;
-    mbedtls_aes_init(&ctx);
-    mbedtls_aes_setkey_enc(&ctx, AES_KEY, 128);
-    uint8_t nonceBlock[16] = {0};
-    memcpy(nonceBlock, &nonce, 4);
-    uint8_t streamBlock[16] = {0};
-    size_t ncOff = 0;
-    mbedtls_aes_crypt_ctr(&ctx, len, &ncOff, nonceBlock, streamBlock, data, data);
-    mbedtls_aes_free(&ctx);
-}
-
-// =============================================================================
-//  Struttura dati — DEVE essere identica al trasmettitore.
-// =============================================================================
-
-// Struttura pacchetto ricevuto:
-// [nonce 4B] + [payload AES cifrato 19B] + [RSSI 1B se abilitato]
-#define NONCE_SIZE      4
-#define PAYLOAD_SIZE    sizeof(SensorPayload)
-#define PACKET_SIZE     (NONCE_SIZE + PAYLOAD_SIZE + LORA_RSSI_BYTE)
 
 // ── Build registri ────────────────────────────────────────────────────────────
 #define BUILD_REG0  (((LORA_UART_BPS       & 0x07) << 5) | \
@@ -229,9 +218,64 @@ void aesCtr(uint8_t* data, size_t len, uint32_t nonce) {
                      ((LORA_LBT        & 0x01) << 4) | \
                       (LORA_WOR_CYCLE  & 0x07))
 
-// ── Statistiche ───────────────────────────────────────────────────────────────
+// Configurazione seriale coerente con LORA_UART_PARITY (modo normale)
+#if   LORA_UART_PARITY == 0x01
+  #define LORA_SERIAL_CFG   SERIAL_8O1
+#elif LORA_UART_PARITY == 0x02
+  #define LORA_SERIAL_CFG   SERIAL_8E1
+#else
+  #define LORA_SERIAL_CFG   SERIAL_8N1
+#endif
+
+// In config mode (M0=M1=HIGH) l'E220 comunica sempre a 9600 8N1
+#define E220_CONFIG_BAUD    9600
+
+static constexpr uint32_t E220_BAUD_TABLE[8] =
+    { 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200 };
+static_assert(E220_BAUD_TABLE[LORA_UART_BPS & 0x07] == LORA_UART_BAUD,
+              "LORA_UART_BAUD e LORA_UART_BPS non corrispondono");
+
+
+// ╔═══════════════════════════════════════════════════════════════════════════╗
+// ║            DECIFRATURA AES-128 CTR + VERIFICA HMAC-SHA256                ║
+// ╚═══════════════════════════════════════════════════════════════════════════╝
+void aesCtr(uint8_t* data, size_t len, uint32_t nonce) {
+    mbedtls_aes_context ctx;
+    mbedtls_aes_init(&ctx);
+    mbedtls_aes_setkey_enc(&ctx, AES_KEY, 128);
+    uint8_t nonceBlock[16] = {0};
+    memcpy(nonceBlock, &nonce, 4);
+    uint8_t streamBlock[16] = {0};
+    size_t ncOff = 0;
+    mbedtls_aes_crypt_ctr(&ctx, len, &ncOff, nonceBlock, streamBlock, data, data);
+    mbedtls_aes_free(&ctx);
+}
+
+// MAC = primi MAC_SIZE byte di HMAC-SHA256(MAC_KEY, nonce || ciphertext)
+#define MAC_SIZE        4
+void computeMac(const uint8_t *data, size_t len, uint8_t *out) {
+    uint8_t full[32];
+    mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),
+                    MAC_KEY, sizeof(MAC_KEY), data, len, full);
+    memcpy(out, full, MAC_SIZE);
+}
+
+// Confronto a tempo costante (non rivela quanti byte coincidono)
+bool macEqual(const uint8_t *a, const uint8_t *b) {
+    uint8_t diff = 0;
+    for (int i = 0; i < MAC_SIZE; i++) diff |= a[i] ^ b[i];
+    return diff == 0;
+}
+
+// Pacchetto ricevuto (header fixed mode già consumato dal modulo):
+//   [nonce 4B][payload cifrato 10B][MAC 4B][RSSI 1B se abilitato] = 19 byte
+#define NONCE_SIZE      4
+#define PAYLOAD_SIZE    sizeof(SensorPayload)
+#define FRAME_SIZE      (NONCE_SIZE + PAYLOAD_SIZE + MAC_SIZE)
+#define PACKET_SIZE     (FRAME_SIZE + LORA_RSSI_BYTE)
 
 bool configureModule();
+bool readRegisters(uint8_t reg[8]);
 void exitConfigMode();
 bool waitAux(uint32_t timeoutMs = AUX_TIMEOUT_MS);
 void uartFlushRx();
@@ -241,10 +285,13 @@ void printStats();
 // =============================================================================
 void setup() {
     Serial.begin(115200);
-    while (!Serial) delay(10);
+    // Con "USB CDC On Boot" attivo, !Serial resta vero finché un PC non apre
+    // la porta: senza timeout l'RX alimentato da solo non partirebbe mai.
+    uint32_t t0 = millis();
+    while (!Serial && millis() - t0 < 2000) delay(10);
     Serial.println("\n=== E220 Ricevitore ===");
-    Serial.printf("Payload: %d byte  |  CHAN=%d (%.3fMHz)\n",
-                  (int)PAYLOAD_SIZE, LORA_CHANNEL, 850.125f + LORA_CHANNEL);
+    Serial.printf("Payload: %d byte  Pacchetto: %d byte  |  CHAN=%d (%.3fMHz)\n",
+                  (int)PAYLOAD_SIZE, (int)PACKET_SIZE, LORA_CHANNEL, 850.125f + LORA_CHANNEL);
     Serial.printf("REG0=0x%02X  REG1=0x%02X  REG3=0x%02X  mode=%s\n",
                   BUILD_REG0, BUILD_REG1, BUILD_REG3,
                   LORA_TX_MODE ? "FIXED" : "TRANSPARENT");
@@ -253,11 +300,13 @@ void setup() {
     pinMode(PIN_M0, OUTPUT); pinMode(PIN_M1, OUTPUT); pinMode(PIN_AUX, INPUT);
     digitalWrite(PIN_M0, LOW); digitalWrite(PIN_M1, LOW);
 
-    Serial2.begin(LORA_UART_BAUD, SERIAL_8N1, PIN_RX2, PIN_TX2);
+    Serial2.begin(LORA_UART_BAUD, LORA_SERIAL_CFG, PIN_RX2, PIN_TX2);
     delay(500);
 
     if (!waitAux(3000)) {
-        Serial.println("[ERRORE] AUX non HIGH!"); while (true) delay(1000);
+        Serial.println("[ERRORE] AUX non HIGH — riavvio tra 5 s");
+        delay(5000);
+        ESP.restart();
     }
     Serial.println("[OK] Modulo pronto");
     initEspNow();
@@ -278,7 +327,7 @@ void loop() {
     if (Serial2.available() <= 0) return;
 
     uint32_t ws = millis();
-    while (Serial2.available() < (int)PACKET_SIZE && millis()-ws < RX_PACKET_WAIT_MS);
+    while (Serial2.available() < (int)PACKET_SIZE && millis() - ws < RX_PACKET_WAIT_MS) delay(1);
 
     int avail = Serial2.available();
 
@@ -290,132 +339,171 @@ void loop() {
 
     if (avail < (int)PACKET_SIZE) {
         Serial.printf("[WARN] %d byte (attesi %d)\n", avail, (int)PACKET_SIZE);
-        while (Serial2.available()) Serial2.read();
+        uartFlushRx();
         stats.errori++; return;
     }
 
-    // Leggi nonce (4 byte) + payload cifrato (19 byte)
-    uint32_t nonce = 0;
-    Serial2.readBytes((uint8_t*)&nonce, NONCE_SIZE);
+    uint8_t frame[FRAME_SIZE];
+    int n = Serial2.readBytes(frame, FRAME_SIZE);
 
-    uint8_t encrypted[PAYLOAD_SIZE];
-    int n = Serial2.readBytes(encrypted, PAYLOAD_SIZE);
-
-    // Leggi byte RSSI in coda se abilitato
     int rssi = 0;
     if (LORA_RSSI_BYTE && Serial2.available() >= 1) {
         uint8_t r = Serial2.read();
         rssi = -(int)(256 - r);
     }
+    uartFlushRx();   // eventuali byte in più: scartati per risincronizzarsi
 
-    if (n != (int)PAYLOAD_SIZE) {
-        Serial.printf("[ERRORE] Letti %d/%d byte\n", n, (int)PAYLOAD_SIZE);
+    if (n != (int)FRAME_SIZE) {
+        Serial.printf("[ERRORE] Letti %d/%d byte\n", n, (int)FRAME_SIZE);
         stats.errori++; return;
     }
 
-    // Decifra con AES-128 CTR usando il nonce ricevuto
-    aesCtr(encrypted, PAYLOAD_SIZE, nonce);
-    SensorPayload payload;
-    memcpy(&payload, encrypted, PAYLOAD_SIZE);
+    // 1) Autenticità: il MAC copre nonce + ciphertext. Un frame disallineato,
+    //    corrotto o falsificato viene scartato qui, prima di toccare lo stato.
+    uint8_t mac[MAC_SIZE];
+    computeMac(frame, NONCE_SIZE + PAYLOAD_SIZE, mac);
+    if (!macEqual(mac, frame + NONCE_SIZE + PAYLOAD_SIZE)) {
+        Serial.println("[ERRORE] MAC non valido — pacchetto scartato");
+        stats.errori++; return;
+    }
 
-    // Validazione
+    // 2) Replay: il nonce del TX cresce sempre (anche tra reboot, è in NVS)
+    uint32_t nonce;
+    memcpy(&nonce, frame, NONCE_SIZE);
+    if (stats.have_nonce && nonce <= stats.last_nonce) {
+        Serial.printf("[ERRORE] Nonce %lu non crescente (ultimo %lu) — replay scartato\n",
+                      (unsigned long)nonce, (unsigned long)stats.last_nonce);
+        stats.errori++; return;
+    }
+    stats.last_nonce = nonce;
+    stats.have_nonce = true;
+
+    // 3) Decifra e controlla che i valori siano plausibili
+    aesCtr(frame + NONCE_SIZE, PAYLOAD_SIZE, nonce);
+    SensorPayload payload;
+    memcpy(&payload, frame + NONCE_SIZE, PAYLOAD_SIZE);
+
     bool valido = payload.nodeId > 0
-               && payload.batteria_mv > 0 && payload.batteria_mv < 5000
+               && payload.batteria_mv < 5000     // 0 = gauge assente sul TX
                && payload.batteria_soc <= 100;
+    if (!valido) {
+        Serial.printf("[ERRORE] Dati fuori range (node=%u mv=%u soc=%u) — non inoltrati\n",
+                      payload.nodeId, payload.batteria_mv, payload.batteria_soc);
+        stats.errori++; return;
+    }
 
     stats.ok++;
     stats.last_rssi  = rssi;
     stats.last_rx_ms = millis();
 
     printPayload(payload, rssi);
-    if (!valido) Serial.println("         ↑ dati anomali");
     sendToDisplay(payload, rssi);
 }
 
 // =============================================================================
+//  Legge i registri 00H..07H (risposta: C1 00 08 + 8 byte). Richiede config mode.
+// =============================================================================
+bool readRegisters(uint8_t reg[8]) {
+    uartFlushRx();
+    Serial2.write(0xC1); Serial2.write(0x00); Serial2.write(0x08); Serial2.flush();
+    uint32_t t = millis();
+    while (Serial2.available() < 11 && millis() - t < 3000) delay(1);
+    delay(100);
+
+    if (Serial2.available() < 11) {
+        Serial.printf("[ERRORE] Lettura: %d byte (attesi 11)\n", Serial2.available());
+        uartFlushRx();
+        return false;
+    }
+    uint8_t resp[11]; Serial2.readBytes(resp, 11);
+    if (resp[0] != 0xC1 || resp[1] != 0x00 || resp[2] != 0x08) {
+        Serial.printf("[ERRORE] Header: %02X %02X %02X\n", resp[0], resp[1], resp[2]);
+        uartFlushRx();
+        return false;
+    }
+    memcpy(reg, &resp[3], 8);
+    return true;
+}
+
+// =============================================================================
+//  Scrive la configurazione in flash (C0) SOLO se diversa da quella attuale.
+//  CRYPT (06H-07H) non si può rileggere: l'ultimo valore scritto è salvato
+//  nella NVS dell'ESP32 e confrontato con quello di secrets.h.
+// =============================================================================
 bool configureModule() {
     Serial.println("--- Configurazione E220 ---");
 
+    // Config mode: M0=HIGH, M1=HIGH (UART fissa a 9600 8N1)
     digitalWrite(PIN_M0, HIGH); digitalWrite(PIN_M1, HIGH);
     delay(1000); waitAux(3000); delay(300);
 
     Serial2.end(); delay(100);
-    Serial2.begin(LORA_UART_BAUD, SERIAL_8N1, PIN_RX2, PIN_TX2);
-    delay(200); uartFlushRx();
+    Serial2.begin(E220_CONFIG_BAUD, SERIAL_8N1, PIN_RX2, PIN_TX2);
+    delay(200);
 
-    // Leggi 8 registri (0x00..0x07) — risposta 11 byte
-    Serial2.write(0xC1); Serial2.write(0x00); Serial2.write(0x08); Serial2.flush();
-    uint32_t t = millis();
-    while (Serial2.available() < 11 && millis()-t < 3000); delay(100);
+    uint8_t cur[8];
+    if (!readRegisters(cur)) { exitConfigMode(); return false; }
+    Serial.printf("[OK] Letto — ADDR=%02X%02X  REG0=%02X  REG1=%02X  CHAN=%d  REG3=%02X\n",
+                  cur[0], cur[1], cur[2], cur[3], cur[4], cur[5]);
 
-    if (Serial2.available() < 11) {
-        Serial.printf("[ERRORE] Lettura: %d byte\n", Serial2.available());
-        uartFlushRx(); exitConfigMode(); return false;
+    const uint8_t want[8] = {
+        LORA_ADDR_HIGH, LORA_ADDR_LOW, BUILD_REG0, BUILD_REG1,
+        LORA_CHANNEL,   BUILD_REG3,    LORA_CRYPT_HIGH, LORA_CRYPT_LOW
+    };
+    const uint16_t wantCrypt = ((uint16_t)LORA_CRYPT_HIGH << 8) | LORA_CRYPT_LOW;
+
+    Preferences prefs; prefs.begin("lora", false);
+    bool cryptOk = prefs.isKey("crypt") && prefs.getUShort("crypt", 0) == wantCrypt;
+
+    if (memcmp(cur, want, 6) == 0 && cryptOk) {
+        Serial.println("[OK] Registri già corretti — nessuna scrittura in flash");
+        prefs.end();
+        exitConfigMode();
+        return true;
     }
-    uint8_t resp[11]; Serial2.readBytes(resp, 11);
-    if (resp[0]!=0xC1 || resp[1]!=0x00 || resp[2]!=0x08) {
-        Serial.printf("[ERRORE] Header: %02X %02X %02X\n", resp[0], resp[1], resp[2]);
-        exitConfigMode(); return false;
-    }
-
-    uint8_t reg[8]; memcpy(reg, &resp[3], 8);
-    Serial.printf("[OK] Letto — ADDR=%02X%02X  REG0=%02X  REG1=%02X  CHAN=%d  REG3=%02X  CRYPT=%02X%02X\n",
-                  reg[0], reg[1], reg[2], reg[3], reg[4], reg[5], reg[6], reg[7]);
-
-    reg[0] = LORA_ADDR_HIGH;
-    reg[1] = LORA_ADDR_LOW;
-    reg[2] = BUILD_REG0;
-    reg[3] = BUILD_REG1;
-    reg[4] = LORA_CHANNEL;     // ← canale, byte intero 0-80
-    reg[5] = BUILD_REG3;       // ← tx_mode, rssi_byte, lbt, wor
-    reg[6] = LORA_CRYPT_HIGH;
-    reg[7] = LORA_CRYPT_LOW;
 
     uartFlushRx();
     Serial2.write(0xC0); Serial2.write(0x00); Serial2.write(0x08);
-    Serial2.write(reg, 8); Serial2.flush();
-    t = millis();
-    while (Serial2.available() < 11 && millis()-t < 3000); delay(100);
+    Serial2.write(want, 8); Serial2.flush();
+    uint32_t t = millis();
+    while (Serial2.available() < 11 && millis() - t < 3000) delay(1);
+    delay(100);
     uartFlushRx();
 
-    // Verifica
-    Serial2.write(0xC1); Serial2.write(0x00); Serial2.write(0x08); Serial2.flush();
-    t = millis();
-    while (Serial2.available() < 11 && millis()-t < 3000); delay(100);
+    // Verifica (00H-05H, REG1 incluso)
+    uint8_t v[8] = {0};
+    bool ok = readRegisters(v) && memcmp(v, want, 6) == 0;
 
-    uint8_t v[11] = {0}; int n = Serial2.readBytes(v, 11);
-    bool ok = (n==11)
-           && (v[3]==LORA_ADDR_HIGH) && (v[4]==LORA_ADDR_LOW)
-           && (v[5]==BUILD_REG0)
-           && (v[7]==LORA_CHANNEL)
-           && (v[8]==BUILD_REG3);
-
-    if (ok)
+    if (ok) {
+        prefs.putUShort("crypt", wantCrypt);
         Serial.printf("[OK] Scritto — ADDR=%02X%02X  REG0=%02X  REG1=%02X  CHAN=%d (%.3fMHz)  REG3=%02X\n",
-                      v[3], v[4], v[5], v[6], v[7], 850.125f+v[7], v[8]);
-    else {
+                      v[0], v[1], v[2], v[3], v[4], 850.125f + v[4], v[5]);
+    } else {
         Serial.println("[ERRORE] Verifica fallita:");
-        Serial.printf("  Atteso   ADDR=%02X%02X REG0=%02X CHAN=%d REG3=%02X\n",
-                      LORA_ADDR_HIGH, LORA_ADDR_LOW, BUILD_REG0, LORA_CHANNEL, BUILD_REG3);
-        Serial.printf("  Ricevuto ADDR=%02X%02X REG0=%02X CHAN=%d REG3=%02X\n",
-                      v[3], v[4], v[5], v[7], v[8]);
+        Serial.printf("  Atteso   ADDR=%02X%02X REG0=%02X REG1=%02X CHAN=%d REG3=%02X\n",
+                      want[0], want[1], want[2], want[3], want[4], want[5]);
+        Serial.printf("  Ricevuto ADDR=%02X%02X REG0=%02X REG1=%02X CHAN=%d REG3=%02X\n",
+                      v[0], v[1], v[2], v[3], v[4], v[5]);
     }
 
-    exitConfigMode(); return ok;
+    prefs.end();
+    exitConfigMode();
+    return ok;
 }
 
 // =============================================================================
 void exitConfigMode() {
     digitalWrite(PIN_M0, LOW); digitalWrite(PIN_M1, LOW); delay(200);
     Serial2.end(); delay(100);
-    Serial2.begin(LORA_UART_BAUD, SERIAL_8N1, PIN_RX2, PIN_TX2);
+    Serial2.begin(LORA_UART_BAUD, LORA_SERIAL_CFG, PIN_RX2, PIN_TX2);
     delay(200); waitAux(2000);
 }
 
 bool waitAux(uint32_t timeoutMs) {
     uint32_t start = millis();
-    while (digitalRead(PIN_AUX)==LOW) {
-        if (millis()-start > timeoutMs) return false; delay(5);
+    while (digitalRead(PIN_AUX) == LOW) {
+        if (millis() - start > timeoutMs) return false;
+        delay(5);
     }
     return true;
 }
@@ -423,9 +511,11 @@ bool waitAux(uint32_t timeoutMs) {
 void uartFlushRx() { delay(10); while (Serial2.available()) Serial2.read(); }
 
 void printPayload(const SensorPayload &p, int rssi) {
-    Serial.printf("[RX #%lu] Node=%d | Batt=%umV (%u%%, %+d%%/h) | t=%lums",
-                  stats.ok, p.nodeId, p.batteria_mv, p.batteria_soc,
-                  p.batteria_crate, (unsigned long)p.timestamp_ms);
+    char t[12];
+    fmtTenths(t, sizeof(t), p.batteria_crate);
+    Serial.printf("[RX #%lu] Node=%d | Batt=%umV (%u%%, %s%%/h) | t=%lums",
+                  (unsigned long)stats.ok, p.nodeId, p.batteria_mv, p.batteria_soc,
+                  t, (unsigned long)p.timestamp_ms);
     if (LORA_RSSI_BYTE) Serial.printf(" | RSSI=%ddBm", rssi);
     Serial.println();
 }
@@ -434,10 +524,11 @@ void printStats() {
     uint32_t tot = stats.ok + stats.errori;
     Serial.println("────────── STATISTICHE ──────────");
     Serial.printf("  OK: %lu  Errori: %lu (%.1f%%)  Saltati: %lu\n",
-                  stats.ok, stats.errori,
-                  tot > 0 ? (float)stats.errori/tot*100.0f : 0.0f, stats.saltati);
+                  (unsigned long)stats.ok, (unsigned long)stats.errori,
+                  tot > 0 ? (float)stats.errori / tot * 100.0f : 0.0f,
+                  (unsigned long)stats.saltati);
     if (LORA_RSSI_BYTE) Serial.printf("  Ultimo RSSI: %d dBm\n", stats.last_rssi);
     Serial.printf("  Silenzio: %lus\n",
-                  stats.last_rx_ms > 0 ? (millis()-stats.last_rx_ms)/1000 : 0);
+                  (unsigned long)(stats.last_rx_ms > 0 ? (millis() - stats.last_rx_ms) / 1000 : 0));
     Serial.println("─────────────────────────────────\n");
 }

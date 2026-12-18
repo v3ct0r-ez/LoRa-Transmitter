@@ -1,6 +1,14 @@
-#define ILI9341_DRIVER
-#define TFT_WIDTH  320
-#define TFT_HEIGHT 240
+// =============================================================================
+//  User_Setup.h — TFT_eSPI per CYD ESP32-2432S028
+//  Copiare nella cartella della libreria TFT_eSPI (sostituisce User_Setup.h).
+// =============================================================================
+
+#define ILI9341_2_DRIVER       // NON ILI9341_DRIVER: sul CYD dà colori/immagine errati
+#define TFT_WIDTH  240         // dimensioni NATIVE (portrait);
+#define TFT_HEIGHT 320         // setRotation(1) nello sketch → 320x240 landscape
+#define TFT_INVERSION_ON
+
+#define USE_HSPI_PORT          // display su HSPI; il touch XPT2046 usa VSPI separato
 
 #define TFT_MISO  12
 #define TFT_MOSI  13
